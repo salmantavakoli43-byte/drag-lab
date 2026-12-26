@@ -1,0 +1,23 @@
+{
+  "name": "Apex Drag Lab — مسابقه درگ",
+  "short_name": "Drag Lab",
+  "description": "بازی مسابقه درگ با ۱۰ خودرو و موتور فیزیک واقع‌گرایانه ۲۴۰ هرتز",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "any",
+  "background_color": "#090c11",
+  "theme_color": "#090c11",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["games", "racing"]
+}
