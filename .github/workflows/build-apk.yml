@@ -1,0 +1,334 @@
+name: Build Offline Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build Offline WebView APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK: $SDK"
+
+          BUILD_TOOLS_VER=$(ls "$SDK/build-tools" | sort -V | tail -n 1)
+          PLATFORM_DIR=$(ls -d "$SDK/platforms"/android-* | sort -V | tail -n 1)
+          API_LEVEL=$(basename "$PLATFORM_DIR" | sed 's/android-//')
+
+          echo "Build-tools: $BUILD_TOOLS_VER"
+          echo "Platform: $PLATFORM_DIR (API $API_LEVEL)"
+
+          BT="$SDK/build-tools/$BUILD_TOOLS_VER"
+          ANDROID_JAR="$PLATFORM_DIR/android.jar"
+
+          WORK="$PWD/android-build"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/src/com/salmantavakoli/draglab" \
+                   "$WORK/res/values" \
+                   "$WORK/res/mipmap-xxhdpi" \
+                   "$WORK/res/mipmap-xxxhdpi" \
+                   "$WORK/assets/www" \
+                   "$WORK/compiled-res" \
+                   "$WORK/classes" \
+                   "$WORK/dex"
+
+          # Bundle the entire game inside APK assets/www for 100% offline play
+          cp index.html manifest.json icon.svg "$WORK/assets/www/"
+          cp -r assets "$WORK/assets/www/assets"
+          rm -f "$WORK/assets/www/assets/.keep"
+
+          # Generate crisp PNG launcher icon from icon.svg (with pure-Python fallback)
+          if command -v rsvg-convert >/dev/null 2>&1; then
+            rsvg-convert -w 144 -h 144 icon.svg -o "$WORK/res/mipmap-xxhdpi/ic_launcher.png"
+            rsvg-convert -w 192 -h 192 icon.svg -o "$WORK/res/mipmap-xxxhdpi/ic_launcher.png"
+          elif command -v convert >/dev/null 2>&1; then
+            convert -background none icon.svg -resize 144x144 "$WORK/res/mipmap-xxhdpi/ic_launcher.png"
+            convert -background none icon.svg -resize 192x192 "$WORK/res/mipmap-xxxhdpi/ic_launcher.png"
+          else
+            python3 - "$WORK" << 'PYEOF'
+          import os, struct, zlib, sys
+          work = sys.argv[1]
+          def make_png(path, size):
+              rows = []
+              cx = cy = size / 2.0
+              r_outer = size * 0.36
+              r_inner = size * 0.25
+              for y in range(size):
+                  row = bytearray([0])
+                  for x in range(size):
+                      dx, dy = x - cx, y - cy
+                      d = (dx*dx + dy*dy) ** 0.5
+                      if r_inner <= d <= r_outer and dy < size * 0.22:
+                          row.extend([220, 38, 38, 255])
+                      elif d < size * 0.08:
+                          row.extend([245, 158, 11, 255])
+                      else:
+                          row.extend([9, 12, 17, 255])
+                  rows.append(bytes(row))
+              raw = b''.join(rows)
+              def chunk(tag, data):
+                  return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+              png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b'')
+              with open(path, 'wb') as f:
+                  f.write(png)
+          make_png(os.path.join(work, 'res/mipmap-xxhdpi/ic_launcher.png'), 144)
+          make_png(os.path.join(work, 'res/mipmap-xxxhdpi/ic_launcher.png'), 192)
+          PYEOF
+          fi
+
+          # strings.xml
+          cat > "$WORK/res/values/strings.xml" << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Apex Drag Lab</string>
+          </resources>
+          EOF
+
+          # AndroidManifest.xml
+          cat > "$WORK/AndroidManifest.xml" << EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.salmantavakoli.draglab"
+              android:versionCode="1"
+              android:versionName="1.0.0">
+
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="${API_LEVEL}" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:hardwareAccelerated="true"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="fullUser"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # MainActivity.java — Fast hardware-accelerated offline WebView
+          cat > "$WORK/src/com/salmantavakoli/draglab/MainActivity.java" << 'EOF'
+          package com.salmantavakoli.draglab;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+              private WebView webView;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  getWindow().setFlags(
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                      WindowManager.LayoutParams.FLAG_FULLSCREEN
+                  );
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      getWindow().setAttributes(lp);
+                  }
+
+                  webView = new WebView(this);
+                  webView.setBackgroundColor(Color.parseColor("#090c11"));
+                  webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  webView.setVerticalScrollBarEnabled(false);
+                  webView.setHorizontalScrollBarEnabled(false);
+                  webView.setHapticFeedbackEnabled(true);
+
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setAllowContentAccess(true);
+                  s.setAllowFileAccessFromFileURLs(true);
+                  s.setAllowUniversalAccessFromFileURLs(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setBuiltInZoomControls(false);
+                  s.setDisplayZoomControls(false);
+                  s.setSupportZoom(false);
+                  s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient());
+
+                  setContentView(webView);
+                  hideSystemUI();
+
+                  if (savedInstanceState == null) {
+                      webView.loadUrl("file:///android_asset/www/index.html");
+                  } else {
+                      webView.restoreState(savedInstanceState);
+                  }
+              }
+
+              private void hideSystemUI() {
+                  View decor = getWindow().getDecorView();
+                  decor.setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                      | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                      | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                      | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_FULLSCREEN
+                  );
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      hideSystemUI();
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  if (webView != null) {
+                      webView.onPause();
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (webView != null) {
+                      webView.onResume();
+                  }
+                  hideSystemUI();
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  if (webView != null) {
+                      webView.saveState(outState);
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
+          EOF
+
+          # 1. Compile resources
+          "$BT/aapt2" compile --dir "$WORK/res" -o "$WORK/compiled-res.zip"
+
+          # 2. Link resources + bundle offline assets/www inside base APK
+          "$BT/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest "$WORK/AndroidManifest.xml" \
+            --java "$WORK/src" \
+            -A "$WORK/assets" \
+            -o "$WORK/unsigned.apk" \
+            "$WORK/compiled-res.zip"
+
+          # 3. Compile Java sources
+          javac --release 11 \
+            -classpath "$ANDROID_JAR" \
+            -d "$WORK/classes" \
+            "$WORK/src/com/salmantavakoli/draglab/MainActivity.java" \
+            "$WORK/src/com/salmantavakoli/draglab/R.java"
+
+          # 4. Dex with d8
+          "$BT/d8" \
+            --lib "$ANDROID_JAR" \
+            --min-api 24 \
+            --output "$WORK/dex" \
+            $(find "$WORK/classes" -name '*.class')
+
+          # 5. Add classes.dex to APK
+          (cd "$WORK/dex" && zip -u "$WORK/unsigned.apk" classes.dex)
+
+          # 6. Zipalign
+          "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+
+          # 7. Generate release/debug signing keystore & sign APK
+          keytool -genkeypair -v \
+            -keystore "$WORK/draglab.keystore" \
+            -alias draglab \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass draglab123 -keypass draglab123 \
+            -dname "CN=DragLab,O=Salman,C=IR"
+
+          "$BT/apksigner" sign \
+            --ks "$WORK/draglab.keystore" \
+            --ks-key-alias draglab \
+            --ks-pass pass:draglab123 \
+            --key-pass pass:draglab123 \
+            --out "$PWD/drag-lab-offline.apk" \
+            "$WORK/aligned.apk"
+
+          # 8. Verify signature & print size
+          "$BT/apksigner" verify --verbose "$PWD/drag-lab-offline.apk"
+          ls -lh "$PWD/drag-lab-offline.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DragLab-Offline-APK
+          path: drag-lab-offline.apk
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-apk
+          name: Apex Drag Lab — نسخه آفلاین اندروید (APK)
+          body: |
+            نسخه کامل و **۱۰۰٪ آفلاین** بازی **Apex Drag Lab** برای نصب مستقیم روی گوشی اندروید.
+            - همه فایل‌ها و ۲۶ تصویر خودرو/پیست داخل خود APK قرار دارند (بدون نیاز به اینترنت)
+            - بهینه‌شده برای گوشی‌های ضعیف (حالت خودکار `perf-low`)
+            - دکمه‌های لمسی مسابقه‌ای و حالت تمام‌صفحه
+          files: drag-lab-offline.apk
