@@ -29,13 +29,31 @@ jobs:
 
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "Using Android SDK: $SDK"
+          echo "Available platforms:"
+          ls -1 "$SDK/platforms"
 
-          BUILD_TOOLS_VER=$(ls "$SDK/build-tools" | sort -V | tail -n 1)
-          PLATFORM_DIR=$(ls -d "$SDK/platforms"/android-* | sort -V | tail -n 1)
-          API_LEVEL=$(basename "$PLATFORM_DIR" | sed 's/android-//')
+          # Strictly select a STABLE numeric platform (NEVER beta/preview/DEV/ext)
+          PLATFORM_DIR=""
+          for ver in 34 35 33 32 31 30; do
+            if [ -f "$SDK/platforms/android-$ver/android.jar" ]; then
+              PLATFORM_DIR="$SDK/platforms/android-$ver"
+              API_LEVEL="$ver"
+              break
+            fi
+          done
+          if [ -z "$PLATFORM_DIR" ]; then
+            echo "ERROR: No stable Android platform (30-35) found!"
+            exit 1
+          fi
 
-          echo "Build-tools: $BUILD_TOOLS_VER"
-          echo "Platform: $PLATFORM_DIR (API $API_LEVEL)"
+          # Strictly select a stable numeric build-tools version
+          BUILD_TOOLS_VER=$(ls "$SDK/build-tools" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS_VER" ]; then
+            BUILD_TOOLS_VER=$(ls "$SDK/build-tools" | sort -V | tail -n 1)
+          fi
+
+          echo "Selected Build-tools: $BUILD_TOOLS_VER"
+          echo "Selected Platform: $PLATFORM_DIR (stable API $API_LEVEL)"
 
           BT="$SDK/build-tools/$BUILD_TOOLS_VER"
           ANDROID_JAR="$PLATFORM_DIR/android.jar"
@@ -103,15 +121,15 @@ jobs:
           </resources>
           EOF
 
-          # AndroidManifest.xml
+          # AndroidManifest.xml — Compatible with Android 5.0 (API 21) through Android 15/16
           cat > "$WORK/AndroidManifest.xml" << EOF
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.salmantavakoli.draglab"
-              android:versionCode="1"
-              android:versionName="1.0.0">
+              android:versionCode="2"
+              android:versionName="1.0.1">
 
-              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="${API_LEVEL}" />
+              <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="${API_LEVEL}" />
               <uses-permission android:name="android.permission.VIBRATE" />
 
               <application
@@ -275,27 +293,27 @@ jobs:
             -o "$WORK/unsigned.apk" \
             "$WORK/compiled-res.zip"
 
-          # 3. Compile Java sources
-          javac --release 11 \
+          # 3. Compile Java sources (compatible with Java 8+ / API 21+)
+          javac --release 8 \
             -classpath "$ANDROID_JAR" \
             -d "$WORK/classes" \
             "$WORK/src/com/salmantavakoli/draglab/MainActivity.java" \
             "$WORK/src/com/salmantavakoli/draglab/R.java"
 
-          # 4. Dex with d8
+          # 4. Dex with d8 (min-api 21 for Android 5.0+)
           "$BT/d8" \
             --lib "$ANDROID_JAR" \
-            --min-api 24 \
+            --min-api 21 \
             --output "$WORK/dex" \
             $(find "$WORK/classes" -name '*.class')
 
           # 5. Add classes.dex to APK
           (cd "$WORK/dex" && zip -u "$WORK/unsigned.apk" classes.dex)
 
-          # 6. Zipalign
+          # 6. Zipalign (4-byte alignment required for resources.arsc on Android 11+)
           "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
-          # 7. Generate release/debug signing keystore & sign APK
+          # 7. Sign with v1 + v2 + v3 schemes for maximum device compatibility
           keytool -genkeypair -v \
             -keystore "$WORK/draglab.keystore" \
             -alias draglab \
@@ -304,6 +322,9 @@ jobs:
             -dname "CN=DragLab,O=Salman,C=IR"
 
           "$BT/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --ks "$WORK/draglab.keystore" \
             --ks-key-alias draglab \
             --ks-pass pass:draglab123 \
@@ -311,8 +332,14 @@ jobs:
             --out "$PWD/drag-lab-offline.apk" \
             "$WORK/aligned.apk"
 
-          # 8. Verify signature & print size
+          # 8. Strict verification (badging + alignment + signature)
           "$BT/apksigner" verify --verbose "$PWD/drag-lab-offline.apk"
+          "$BT/zipalign" -c 4 "$PWD/drag-lab-offline.apk"
+          "$BT/aapt2" dump badging "$PWD/drag-lab-offline.apk" | head -n 20
+          if "$BT/aapt2" dump badging "$PWD/drag-lab-offline.apk" | grep -qiE "codename='DEV'|beta"; then
+            echo "ERROR: APK contains DEV/beta codename!"
+            exit 1
+          fi
           ls -lh "$PWD/drag-lab-offline.apk"
 
       - name: Upload APK Artifact
@@ -324,11 +351,11 @@ jobs:
       - name: Publish APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-apk
-          name: Apex Drag Lab — نسخه آفلاین اندروید (APK)
+          tag_name: v1.0.1-apk
+          name: Apex Drag Lab v1.0.1 — نسخه آفلاین اندروید (APK اصلاح‌شده)
           body: |
-            نسخه کامل و **۱۰۰٪ آفلاین** بازی **Apex Drag Lab** برای نصب مستقیم روی گوشی اندروید.
-            - همه فایل‌ها و ۲۶ تصویر خودرو/پیست داخل خود APK قرار دارند (بدون نیاز به اینترنت)
-            - بهینه‌شده برای گوشی‌های ضعیف (حالت خودکار `perf-low`)
-            - دکمه‌های لمسی مسابقه‌ای و حالت تمام‌صفحه
+            نسخه اصلاح‌شده و **۱۰۰٪ آفلاین** بازی **Apex Drag Lab** برای اندروید ۵.۰ به بالا (API 21–34).
+            - رفع مشکل نصب نشدن (نسخه قبلی با SDK آزمایشی `38.0-beta1 DEV` ساخته شده بود)
+            - امضای کامل `v1 + v2 + v3` و ترازبندی `zipalign` تأییدشده
+            - همه فایل‌ها و ۲۶ تصویر داخل خود APK قرار دارند (بدون نیاز به اینترنت)
           files: drag-lab-offline.apk
